@@ -6,6 +6,7 @@ import {
 import { getModePack } from "../autoCombo/modePacks.ts";
 import { resolveNadirRoutingConfig } from "../autoCombo/nadirStrategy.ts";
 import { resolveDecisionRoutingConfig } from "../decision/schema.ts";
+import { resolveTierRoutingConfig } from "../autoCombo/tamarilloTier.ts";
 import { isRecord } from "./comboData.ts";
 import { readAccountPreferences } from "./accountPreferences.ts";
 import { resolveAutoResetWindowConfig, resolveSlaRoutingPolicy } from "./quotaScoring.ts";
@@ -68,6 +69,7 @@ export function parseAutoConfig(combo: ComboLike, eligibleTargets: ResolvedCombo
   const slaPolicy = resolveSlaRoutingPolicy(autoConfigSource);
   const nadirConfig = resolveNadirRoutingConfig(autoConfigSource.nadir);
   const decisionConfig = resolveDecisionRoutingConfig(autoConfigSource.decision);
+  const tierRoutingConfig = resolveTierRoutingConfig(autoConfigSource.tierRouting);
 
   return {
     routingStrategy,
@@ -81,6 +83,7 @@ export function parseAutoConfig(combo: ComboLike, eligibleTargets: ResolvedCombo
     slaPolicy,
     nadirConfig,
     decisionConfig,
+    tierRoutingConfig,
     accountPreferences: readAccountPreferences(autoConfigSource.accountPreferences),
   };
 }

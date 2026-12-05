@@ -183,6 +183,36 @@ const comboServiceTierSchema = z
   .toLowerCase()
   .pipe(z.enum(OPENAI_SERVICE_TIER_VALUES));
 
+const tierRoutingModelList = z.array(z.string().trim().min(1).max(300)).max(200).optional();
+
+// Tamarillo tier routing (open-sse/services/autoCombo/tamarilloTier.ts). Thresholds are
+// P(strong) cutoffs sent to the classifier; omitted ones use the service defaults.
+export const tierRoutingSchema = z
+  .object({
+    enabled: z.boolean().optional(),
+    baseUrl: z.string().trim().max(500).optional(),
+    timeoutMs: z.coerce.number().int().min(20).max(2000).optional(),
+    mediumThreshold: z.coerce.number().min(0).max(1).optional(),
+    strongThreshold: z.coerce.number().min(0).max(1).optional(),
+    ruleFloor: z.boolean().optional(),
+    tiers: z
+      .object({
+        weak: tierRoutingModelList,
+        medium: tierRoutingModelList,
+        strong: tierRoutingModelList,
+      })
+      .strict()
+      .optional(),
+  })
+  .strict()
+  .refine(
+    (v) =>
+      v.mediumThreshold === undefined ||
+      v.strongThreshold === undefined ||
+      v.mediumThreshold <= v.strongThreshold,
+    { message: "mediumThreshold must not exceed strongThreshold", path: ["mediumThreshold"] }
+  );
+
 export const comboRuntimeConfigSchema = z
   .object({
     responseValidation: responseValidationSchema.optional(),
@@ -275,13 +305,19 @@ export const comboRuntimeConfigSchema = z
       })
       .strict()
       .optional(),
+    // Tamarillo tier routing (open-sse/services/autoCombo/tamarilloTier.ts): the classifier
+    // picks weak | medium | strong, the router strategy then picks inside that tier.
+    tierRouting: tierRoutingSchema.optional(),
     // `decision` auto-router strategy (open-sse/services/autoCombo/decisionStrategy.ts).
     // Strict: the credential is a connectionId reference, never a stored apiKey.
     decision: decisionRoutingConfigSchema.optional(),
     // Virtual/auto combos keep their router knobs under `config.auto`; only its decision
     // block is validated here, the rest stays as free-form as before.
     auto: z
-      .object({ decision: decisionRoutingConfigSchema.optional() })
+      .object({
+        decision: decisionRoutingConfigSchema.optional(),
+        tierRouting: tierRoutingSchema.optional(),
+      })
       .passthrough()
       .nullable()
       .optional(),
@@ -372,6 +408,22 @@ export const comboRuntimeConfigSchema = z
       .optional(),
   })
   .passthrough()
+  .superRefine((config, ctx) => {
+    // `nadir` and `decision` pick the model from the prompt themselves, which is the job the
+    // tier classifier takes over; with both on, the two deciders would contradict each other.
+    const tierRouting = config.tierRouting ?? config.auto?.tierRouting;
+    const routerStrategy = config.routerStrategy ?? config.auto?.routerStrategy;
+    if (
+      tierRouting?.enabled === true &&
+      (routerStrategy === "nadir" || routerStrategy === "decision")
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["tierRouting", "enabled"],
+        message: `tier routing cannot be combined with the "${routerStrategy}" router strategy`,
+      });
+    }
+  })
   .transform((config) => {
     // Backward-compat shim: combos stored prior to v3.8.33 may carry zero-latency
     // feature flags (fallbackCompressionMode !== "off", hedging === true, or

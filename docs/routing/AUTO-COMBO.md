@@ -1010,6 +1010,72 @@ classifier you choose, not by Nadir specifically.
 
 ---
 
+### Tier routing (Tamarillo)
+
+Tier routing splits an auto combo's models into `weak`, `medium` and `strong`. For each
+request a local [`tamarillo-router`](#tier-routing-service-contract) classifier picks the
+tier; the **Router Strategy** of the Intelligent Auto step (`rules`, `score`, `cost`,
+`latency`, `sla-aware`, `lkgp`) then chooses the model and account **inside that tier only**.
+Mode pack, weights, exploration rate, SLA policy, budget cap and account preferences keep
+applying inside the tier. `nadir` and `decision` choose the model from the prompt themselves,
+so the combo schema rejects them together with tier routing.
+
+```json
+{
+  "strategy": "auto",
+  "config": {
+    "routerStrategy": "cost",
+    "tierRouting": {
+      "enabled": true,
+      "baseUrl": "http://127.0.0.1:20190",
+      "timeoutMs": 500,
+      "mediumThreshold": 0.45,
+      "strongThreshold": 0.82,
+      "ruleFloor": false,
+      "tiers": {
+        "weak": ["provider/small-model"],
+        "medium": ["provider/mid-model"],
+        "strong": ["provider/frontier-model"]
+      }
+    }
+  }
+}
+```
+
+- **Flag.** `TAMARILLO_TIER_ROUTING_ENABLED` (default `false`) must be on, in addition to
+  `tierRouting.enabled`. While it is off the combo makes no call and routes as before.
+- **Tiers.** `tiers` lists the combo's models per tier (`provider/model` as written in the
+  combo steps). With all three lists empty, tiers follow the price class: free is weak, cheap
+  is medium, premium is strong. With any list set, a model listed in none has no tier and is
+  tried only after every tiered model.
+- **Order.** The first tier with a routable candidate, starting at the one the classifier
+  chose, supplies the selection pool: chosen tier, then stronger tiers (nearest first), then
+  weaker ones. The fallback chain keeps the same tier order, and an explicit tier choice
+  overrides `preserveRungOrder`.
+- **Thresholds.** `mediumThreshold` / `strongThreshold` are `P(strong)` cutoffs sent with each
+  call (0 to 1, medium not above strong). Omitted ones use the service defaults.
+- **`ruleFloor`.** When `true`, the tier is raised to at least what the built-in complexity
+  rules recommend (free, cheap, premium map to weak, medium, strong). Tool-using requests then
+  start at medium. Off by default.
+- **Text sent.** Only the head (at most 16000 characters) of the last user message that has
+  text goes to the service. User turns that hold only tool results are skipped.
+- **Fail-open.** A timeout (default 500 ms, 20 to 2000), non-2xx, malformed answer or
+  unreachable service leaves routing unchanged. After a failure the combo skips the service
+  for 30 s per base URL. Log lines carry `tier=` (or `tier=failopen (...)`) on the
+  `Auto selection:` entry.
+- **URL.** `config.tierRouting.baseUrl`, else `OMNIROUTE_TAMARILLO_URL`, else
+  `http://127.0.0.1:20190`. The service has no authentication: keep it on loopback or a
+  trusted LAN.
+
+<a id="tier-routing-service-contract"></a>
+
+**Service contract.** `POST {baseUrl}/v1/classify` with `{"text": "...",
+"medium_threshold": 0.45, "strong_threshold": 0.82}` (both thresholds optional) must answer
+`{"tier": "weak" | "medium" | "strong", "p_strong": 0.0 to 1.0}`. Any other `tier` value is
+treated as a failed call.
+
+---
+
 ### Custom router strategies
 
 You can register your own `RouterStrategy` implementation via the public API:

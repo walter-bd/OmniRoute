@@ -15,9 +15,14 @@ import { cn } from "@/shared/utils/cn";
 import {
   DEFAULT_INTELLIGENT_WEIGHTS,
   applyIntelligentRoutingConfigPatch,
+  assignModelTier,
+  buildTierRoutingPatch,
   FACTOR_LABELS,
+  getModelTier,
   MODE_PACK_OPTIONS,
   ROUTER_STRATEGY_OPTIONS,
+  TIER_ROUTER_STRATEGY_OPTIONS,
+  TIER_ROUTING_TIERS,
   normalizeIntelligentRoutingConfig,
 } from "@/lib/combos/intelligentRouting";
 import { isDecisionRouterStrategy } from "@/lib/combos/decisionModelDraft";
@@ -189,6 +194,149 @@ function NadirSettingsSection({
   );
 }
 
+// `config.tierRouting` is validated by comboRuntimeConfigSchema; anything else reads as empty.
+function readTierRoutingBlock(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function TierRoutingSection({
+  t,
+  value,
+  stepModels,
+  onPatch,
+}: {
+  t: any;
+  value: unknown;
+  stepModels: string[];
+  onPatch: (patch: Record<string, unknown>) => void;
+}) {
+  const block = readTierRoutingBlock(value);
+  const enabled = block.enabled === true;
+  const numberOrUndefined = (raw: string) => (raw ? Number(raw) : undefined);
+
+  return (
+    <Card.Section>
+      <div>
+        <p className="text-xs font-semibold text-text-main">
+          {getI18nOrFallback(t, "tierRoutingTitle", "Tier routing (Tamarillo)")}
+        </p>
+        <p className="text-xs text-text-muted mt-1">
+          {getI18nOrFallback(
+            t,
+            "tierRoutingHint",
+            "A local Tamarillo classifier picks weak, medium or strong for each request; the Router Strategy below then chooses the model and account inside that tier. Needs the TAMARILLO_TIER_ROUTING_ENABLED feature flag. Any failure or timeout routes without tiers."
+          )}
+        </p>
+      </div>
+
+      <Checkbox
+        className="mt-3 text-xs"
+        checked={enabled}
+        onChange={(event) => onPatch({ enabled: event.target.checked })}
+        label={getI18nOrFallback(t, "tierRoutingEnabledLabel", "Route by Tamarillo tier")}
+      />
+
+      {enabled && (
+        <>
+          <div className="mt-3 grid grid-cols-1 md:grid-cols-4 gap-3">
+            <Input
+              label={getI18nOrFallback(t, "tierRoutingBaseUrlLabel", "Service URL")}
+              type="url"
+              value={typeof block.baseUrl === "string" ? block.baseUrl : ""}
+              placeholder="http://127.0.0.1:20190"
+              onChange={(event) => onPatch({ baseUrl: event.target.value.trim() })}
+            />
+            <Input
+              label={getI18nOrFallback(t, "tierRoutingTimeoutLabel", "Timeout (ms)")}
+              type="number"
+              min="20"
+              max="2000"
+              step="10"
+              value={typeof block.timeoutMs === "number" ? block.timeoutMs : ""}
+              placeholder="500"
+              onChange={(event) => onPatch({ timeoutMs: numberOrUndefined(event.target.value) })}
+            />
+            <Input
+              label={getI18nOrFallback(t, "tierRoutingMediumLabel", "Medium from P(strong)")}
+              type="number"
+              min="0"
+              max="1"
+              step="0.01"
+              value={typeof block.mediumThreshold === "number" ? block.mediumThreshold : ""}
+              placeholder="0.45"
+              onChange={(event) =>
+                onPatch({ mediumThreshold: numberOrUndefined(event.target.value) })
+              }
+            />
+            <Input
+              label={getI18nOrFallback(t, "tierRoutingStrongLabel", "Strong from P(strong)")}
+              type="number"
+              min="0"
+              max="1"
+              step="0.01"
+              value={typeof block.strongThreshold === "number" ? block.strongThreshold : ""}
+              placeholder="0.82"
+              onChange={(event) =>
+                onPatch({ strongThreshold: numberOrUndefined(event.target.value) })
+              }
+            />
+          </div>
+
+          <p className="text-xs text-text-muted mt-3">
+            {getI18nOrFallback(
+              t,
+              "tierRoutingModelsHint",
+              "Assign this combo's models to tiers. With none assigned, tiers follow price: free is weak, cheap is medium, premium is strong. Models left unassigned are tried last."
+            )}
+          </p>
+          <div className="mt-2 grid grid-cols-1 md:grid-cols-2 gap-3">
+            {stepModels.map((model) => (
+              <Select
+                key={model}
+                label={model}
+                value={getModelTier(block, model)}
+                onChange={(event) =>
+                  onPatch({
+                    tiers: assignModelTier(
+                      block,
+                      model,
+                      TIER_ROUTING_TIERS.find((tier) => tier === event.target.value) ?? ""
+                    ),
+                  })
+                }
+                options={[
+                  { value: "", label: getI18nOrFallback(t, "tierRoutingUnassigned", "Unassigned") },
+                  ...TIER_ROUTING_TIERS.map((tier) => ({
+                    value: tier,
+                    label: getI18nOrFallback(
+                      t,
+                      `tierRoutingTier${tier[0].toUpperCase()}${tier.slice(1)}`,
+                      tier[0].toUpperCase() + tier.slice(1)
+                    ),
+                  })),
+                ]}
+              />
+            ))}
+          </div>
+
+          <Checkbox
+            className="mt-3 text-xs"
+            checked={block.ruleFloor === true}
+            onChange={(event) => onPatch({ ruleFloor: event.target.checked })}
+            label={getI18nOrFallback(
+              t,
+              "tierRoutingRuleFloorLabel",
+              "Never go below the tier the built-in complexity rules recommend (tool-using requests start at medium)."
+            )}
+          />
+        </>
+      )}
+    </Card.Section>
+  );
+}
+
 export default function BuilderIntelligentStep({
   t,
   config,
@@ -207,6 +355,7 @@ export default function BuilderIntelligentStep({
 }) {
   const normalizedConfig = normalizeIntelligentRoutingConfig(config);
   const isSlaAwareStrategy = ["sla-aware", "sla"].includes(normalizedConfig.routerStrategy);
+  const tierRoutingEnabled = readTierRoutingBlock(config.tierRouting).enabled === true;
   const providerOptions = useMemo(
     () => toProviderOptions(activeProviders, normalizedConfig.candidatePool),
     [activeProviders, normalizedConfig.candidatePool]
@@ -313,6 +462,13 @@ export default function BuilderIntelligentStep({
         </div>
       </Card.Section>
 
+      <TierRoutingSection
+        t={t}
+        value={config.tierRouting}
+        stepModels={stepModels}
+        onPatch={(patch) => updateConfig(buildTierRoutingPatch(config, patch))}
+      />
+
       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
         <Card.Section>
           <Select
@@ -335,7 +491,10 @@ export default function BuilderIntelligentStep({
             label={getI18nOrFallback(t, "routerStrategyLabel", "Router Strategy")}
             value={normalizedConfig.routerStrategy}
             onChange={(event) => updateConfig({ routerStrategy: event.target.value })}
-            options={ROUTER_STRATEGY_OPTIONS.map((strategy) => ({
+            options={(tierRoutingEnabled
+              ? TIER_ROUTER_STRATEGY_OPTIONS
+              : ROUTER_STRATEGY_OPTIONS
+            ).map((strategy) => ({
               value: strategy.id,
               label:
                 strategy.id === "rules"

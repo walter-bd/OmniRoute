@@ -252,3 +252,72 @@ export function applyIntelligentRoutingConfigPatch(
     },
   };
 }
+
+export type TierRoutingTier = "weak" | "medium" | "strong";
+export const TIER_ROUTING_TIERS: readonly TierRoutingTier[] = ["weak", "medium", "strong"];
+
+/**
+ * The six telemetry strategies. `nadir` and `decision` pick the model from the prompt
+ * themselves, the job tier routing takes over, so they are not offered with it.
+ */
+export const TIER_ROUTER_STRATEGY_OPTIONS = ROUTER_STRATEGY_OPTIONS.filter(
+  (option) => option.id !== "nadir" && option.id !== "decision"
+);
+
+/**
+ * Next `config.tierRouting` after a field patch. Cleared fields (undefined or "") drop out
+ * so the service defaults and env fallbacks apply again.
+ */
+export function mergeTierRoutingBlock(
+  current: unknown,
+  patch: Record<string, unknown>
+): Record<string, unknown> {
+  const merged = { ...(isRecord(current) ? current : {}), ...patch };
+  return Object.fromEntries(
+    Object.entries(merged).filter(([, value]) => value !== undefined && value !== "")
+  );
+}
+
+/** The tier a model is assigned to in `tierRouting.tiers`, or "" when it is in none. */
+export function getModelTier(tierRouting: unknown, model: string): TierRoutingTier | "" {
+  const tiers = isRecord(tierRouting) && isRecord(tierRouting.tiers) ? tierRouting.tiers : {};
+  return (
+    TIER_ROUTING_TIERS.find((tier) => {
+      const list = tiers[tier];
+      return Array.isArray(list) && list.includes(model);
+    }) ?? ""
+  );
+}
+
+/** `tiers` with `model` moved to `tier` (or removed from all tiers when `tier` is ""). */
+export function assignModelTier(
+  tierRouting: unknown,
+  model: string,
+  tier: TierRoutingTier | ""
+): Record<TierRoutingTier, string[]> {
+  const tiers = isRecord(tierRouting) && isRecord(tierRouting.tiers) ? tierRouting.tiers : {};
+  const next = { weak: [], medium: [], strong: [] } as Record<TierRoutingTier, string[]>;
+  for (const name of TIER_ROUTING_TIERS) {
+    const list = Array.isArray(tiers[name]) ? (tiers[name] as unknown[]) : [];
+    next[name] = list.filter((id): id is string => typeof id === "string" && id !== model);
+  }
+  if (tier) next[tier].push(model);
+  return next;
+}
+
+/**
+ * Config patch for editing the tier routing block. Turning it on while the router strategy is
+ * `nadir` or `decision` also resets the strategy to `rules`, which the schema would reject
+ * together with tier routing.
+ */
+export function buildTierRoutingPatch(
+  config: Record<string, unknown>,
+  patch: Record<string, unknown>
+): Record<string, unknown> {
+  const tierRouting = mergeTierRoutingBlock(config.tierRouting, patch);
+  const strategy = normalizeIntelligentRoutingConfig(config).routerStrategy;
+  const conflicts = strategy === "nadir" || strategy === "decision";
+  return tierRouting.enabled === true && conflicts
+    ? { tierRouting, routerStrategy: "rules" }
+    : { tierRouting };
+}

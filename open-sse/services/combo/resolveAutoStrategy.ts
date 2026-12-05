@@ -56,6 +56,17 @@ import type {
 } from "./types.ts";
 import { normalizeAutoConnectionScope } from "./autoConnectionScope.ts";
 import { firstAccountPreferenceTier, orderAccountPreferences } from "./accountPreferences.ts";
+import {
+  applyRuleFloor,
+  createTierResolver,
+  defaultTierClassifier,
+  firstTierSubset,
+  orderByTier,
+  TAMARILLO_FLAG,
+  type Tier,
+  type TierTarget,
+} from "../autoCombo/tamarilloTier.ts";
+import { isRegisteredFeatureFlagEnabled } from "../../utils/registeredFeatureFlag.ts";
 
 /**
  * Dependency-injected `buildAutoCandidates` — it lives in `combo.ts` (the host of
@@ -352,6 +363,7 @@ export async function resolveAutoStrategyOrder(
     nadirConfig,
     decisionConfig,
     accountPreferences,
+    tierRoutingConfig,
   } = autoConfig;
 
   // Per-request overrides (#6023 / #6024 / #6025 / #3470): X-OmniRoute-Budget,
@@ -386,6 +398,17 @@ export async function resolveAutoStrategyOrder(
       }, budgetCap=${requestBudgetCap ?? "—"}, budgetFallback=${requestBudgetFallback ?? "—"})`
     );
   }
+
+  // Tamarillo tier routing: start the classifier now so its round trip overlaps candidate
+  // building below. `classify` never rejects; a failure resolves to `ok: false` (fail-open).
+  // nadir/decision pick the model from the prompt themselves, so they never combine with it.
+  const tierPromise =
+    tierRoutingConfig &&
+    routingStrategy !== "nadir" &&
+    routingStrategy !== "decision" &&
+    isRegisteredFeatureFlagEnabled(TAMARILLO_FLAG)
+      ? defaultTierClassifier.classify(body.messages, tierRoutingConfig)
+      : null;
 
   let lastKnownGoodProvider: string | undefined;
   try {
@@ -502,10 +525,40 @@ export async function resolveAutoStrategyOrder(
   const healthyCandidates = routableCandidates.filter(
     (candidate) => !penalisedKeys.has(candidate.executionKey)
   );
-  const selectionCandidates = firstAccountPreferenceTier(
+  let selectionCandidates = firstAccountPreferenceTier(
     healthyCandidates.length > 0 ? healthyCandidates : routableCandidates,
     accountPreferences
   );
+  // Narrow to the tier Tamarillo chose (first tier with a routable candidate, then stronger
+  // tiers, then weaker). The configured router strategy picks inside that subset only.
+  let tierChoice: { tier: Tier; pStrong: number } | null = null;
+  let tierOf: ((target: TierTarget) => Tier | null) | null = null;
+  let tierLogNote = "";
+  if (tierPromise && tierRoutingConfig) {
+    const classification = await tierPromise;
+    if (classification.ok === true) {
+      const tier = tierRoutingConfig.ruleFloor
+        ? applyRuleFloor(classification.tier, autoManifestHint?.recommendedMinTier)
+        : classification.tier;
+      tierOf = createTierResolver(tierRoutingConfig);
+      const narrowed = firstTierSubset(selectionCandidates, tierOf, tier);
+      if (narrowed.tier === null) {
+        tierLogNote = " | tier=none (no model of this combo has a tier)";
+      } else {
+        tierChoice = { tier, pStrong: classification.pStrong };
+        selectionCandidates = narrowed.items;
+        const p = Number.isFinite(classification.pStrong)
+          ? classification.pStrong.toFixed(2)
+          : "n/a";
+        tierLogNote = ` | tier=${tier}${tier === narrowed.tier ? "" : `->${narrowed.tier}`} p_strong=${p} ${classification.ms}ms`;
+      }
+    } else {
+      tierLogNote = ` | tier=failopen (${classification.reason})`;
+    }
+  }
+  // Stable: score order is kept inside each tier; models without a tier go last.
+  const byTier = <T extends TierTarget>(items: T[]): T[] =>
+    tierChoice && tierOf ? orderByTier(items, tierOf, tierChoice.tier) : items;
   // G2: Register candidates so chatCore can mark quotaSoftPenalty via setCandidateQuotaSoftPenalty.
   _registerExecutionCandidates(routableCandidates);
   if (routableCandidates.length > 0) {
@@ -594,9 +647,11 @@ export async function resolveAutoStrategyOrder(
 
     const routableKeys = new Set(routableCandidates.map((candidate) => candidate.executionKey));
     const rankedTargets = orderAccountPreferences(
-      scoredTargets
-        .filter((entry) => !restrictToRoutable || routableKeys.has(entry.target.executionKey))
-        .map((entry) => entry.target),
+      byTier(
+        scoredTargets
+          .filter((entry) => !restrictToRoutable || routableKeys.has(entry.target.executionKey))
+          .map((entry) => entry.target)
+      ),
       accountPreferences
     );
     const selectedTarget =
@@ -624,13 +679,15 @@ export async function resolveAutoStrategyOrder(
     // routable ranked ones (and, when the cutoff is OFF, makes this identical to
     // the pre-cutoff behavior), but a quota-blocked target still survives as a
     // final fallback instead of vanishing — the hard cutoff only de-prioritizes.
+    // An explicit tier choice overrides the incoming rung order.
     const preserveRungOrder =
+      tierChoice === null &&
       (combo as { autoConfig?: { preserveRungOrder?: unknown } })?.autoConfig?.preserveRungOrder ===
-      true;
+        true;
     const headTargets = preserveRungOrder
       ? restoreIncomingOrder(rankedTargets, eligibleTargets)
       : [selectedTarget, ...rankedTargets];
-    let fallbackTargets = hasAccountPreferences ? [] : eligibleTargets;
+    let fallbackTargets = hasAccountPreferences ? [] : byTier(eligibleTargets);
     if (strictBudgetCap) {
       fallbackTargets = filterBudgetFallbackTargets(
         fallbackTargets,
@@ -660,7 +717,7 @@ export async function resolveAutoStrategyOrder(
 
     log.info(
       "COMBO",
-      `Auto selection: ${selectedTarget?.modelStr || `${selectedProvider}/${selectedModel}`} | intent=${intent} task=${taskType} | strategy=${routingStrategy} | ${selectionReason}`
+      `Auto selection: ${selectedTarget?.modelStr || `${selectedProvider}/${selectedModel}`} | intent=${intent} task=${taskType} | strategy=${routingStrategy} | ${selectionReason}${tierLogNote}`
     );
   } else {
     log.warn("COMBO", "Auto strategy has no candidates, keeping default ordering");
